@@ -1,8 +1,14 @@
-# Samsung Call Recording Shrinker
+# Call Recording Shrinker
 
-Shrinks **Samsung phone call recordings** to a small fraction of their size, for when you want to keep old calls but don't need high-quality audio. In tests, 128 kbps files came out at about 8% of their original size.
+Shrinks call and voice recordings to a small fraction of their size, for when you want to keep them but don't need high-quality audio. In tests, 128 kbps files came out at about 8% of their original size.
 
-> **For Samsung call recordings only.** It reads call dates from Samsung's file names, such as `Call recording Mom_240115_143022.m4a`. Recordings from other phones are not supported.
+Made with **Samsung call recordings** in mind, but it works with speech recordings from any phone or recorder.
+
+> **About dates:** the script reads the call date and time from Samsung's default file names, such as `Call recording Mom_240115_143022.m4a`. For files without a date like this in the name, it uses the file's modified date, which may be wrong if the file was copied. This affects the date and time filters, quality by date, and the list by year.
+
+> **Not for music:** the output is mono and tuned for speech.
+
+Supported files: m4a, mp3, amr, awb, 3ga, 3gp, aac, wav, ogg, opus, flac, mp4 (audio only)
 
 ## Features
 
@@ -23,7 +29,7 @@ Then open a new terminal window.
 
 ## Use
 
-1. Copy the recordings from your phone to a folder on your PC.
+1. Copy the recordings to a folder on your PC.
 2. Run:
    ```
    python shrink_calls.py
