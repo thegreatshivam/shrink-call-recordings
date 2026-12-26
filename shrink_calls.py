@@ -6,7 +6,10 @@ Shrink call recordings to a very small size (Opus speech audio, mono).
 - You can stop any time (Ctrl+C) and run it again: finished files are skipped.
 - Every setting has a default. Press Enter to accept it.
 
-Needs: Python 3.8+ and ffmpeg
+- Recordings that were cut off ("moov" missing) can be repaired if untrunc is found:
+  https://github.com/anthwlock/untrunc/releases - extract it next to this script.
+
+Needs: Python 3.8+ and ffmpeg (untrunc is optional)
 Run:   python shrink_calls.py
 """
 import calendar
@@ -32,7 +35,8 @@ MIN_FREE = 200 * 1024 * 1024  # stop before the destination drive is completely 
 SAVED = Path.home() / ".shrink_calls.json"
 CORES = os.cpu_count() or 4
 DEFAULTS = {"quality": "2", "split": [], "from": "", "to": "", "hours": "", "name": "", "exclude": "",
-            "size": "", "length": "", "types": "", "volume": False, "redo": False, "workers": CORES}
+            "size": "", "length": "", "types": "", "volume": False, "redo": False, "workers": CORES,
+            "repair": True}
 
 
 # ---------- small helpers ----------
@@ -45,8 +49,8 @@ def human(n):
     return f"{n:.2f} TB"
 
 
-def run(cmd):
-    return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+def run(cmd, **options):
+    return subprocess.run(cmd, **options, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
 
 
@@ -270,6 +274,8 @@ def convert(f, dst, s, stop):
                  "-frame_duration", "60", "-threads", "1", "-f", "ogg", str(tmp)])
         if stop.is_set():
             return "stopped", 0, 0, ""
+        if "moov atom not found" in r.stderr:
+            return "damaged", size, 0, "cut off while recording or copying (moov missing)"
         if r.returncode != 0:
             lines = r.stderr.strip().splitlines()
             return "failed", size, 0, lines[-1] if lines else "ffmpeg error"
@@ -295,6 +301,72 @@ def convert(f, dst, s, stop):
             pass
 
 
+def find_untrunc():
+    """On the PATH, next to this script, or in an untrunc... folder next to it."""
+    name = "untrunc.exe" if os.name == "nt" else "untrunc"
+    here = Path(__file__).resolve().parent
+    for pattern in (name, f"untrunc*/{name}", f"untrunc*/*/{name}"):
+        for found in here.glob(pattern):
+            if found.is_file():
+                return str(found)
+    return shutil.which("untrunc")
+
+
+def repair(f, files, dst, s, stop, tool):
+    """Rebuild a cut-off recording using healthy ones as a guide, then convert it.
+    Works on copies in a temporary folder. Returns (status, size, new size, message)."""
+    src, size = f["src"], f["size"]
+    if size < 10000:
+        return "failed", size, 0, "damaged and almost empty, nothing to recover"
+    work = dst / ".repair"
+    ext = src.suffix.lower()
+    same_type = [g for g in files if g is not f and g["src"].suffix.lower() == ext and g["size"] > 10000]
+    same_type.sort(key=lambda g: abs(g["when"] - f["when"]))  # closest date: most likely same phone settings
+    best, tried = None, 0
+    try:
+        for g in same_type[:20]:
+            secs = duration(g["src"])
+            if not secs:
+                continue
+            tried += 1
+            shutil.rmtree(work, ignore_errors=True)
+            work.mkdir(parents=True)
+            shutil.copyfile(g["src"], work / f"good{ext}")
+            shutil.copyfile(src, work / f"broken{ext}")
+            try:
+                run([tool, "-n", f"good{ext}", f"broken{ext}"], cwd=str(work), timeout=600)
+            except subprocess.TimeoutExpired:
+                pass
+            for fixed in work.glob("broken*_fixed*"):
+                got = duration(fixed) or 0
+                share = got / (size * secs / g["size"])  # compared with what the file size suggests
+                if got >= 1 and (not best or got > best[0]):
+                    keep = dst / f".repaired{ext}"
+                    os.replace(fixed, keep)
+                    best = got, share, keep
+            if tried == 3 or (best and best[1] > 0.9):
+                break
+        if not best:
+            return "failed", size, 0, "damaged, and the repair did not work" if tried else \
+                f"damaged, and there is no healthy {ext} file to use as a guide"
+        got, share, keep = best
+        st = src.stat()
+        os.utime(keep, (st.st_atime, st.st_mtime))
+        status, _, new, msg = convert({**f, "src": keep}, dst, {**s, "redo": True}, stop)
+        if status not in ("ok", "copied"):
+            return "failed", size, 0, f"damaged, repaired copy could not be converted: {msg}"
+        note = "" if share > 0.75 else " - probably only a part"
+        return "repaired", size, new, f"{got / 60:.1f} min recovered{note}"
+    except OSError as e:
+        return "failed", size, 0, f"damaged, repair stopped: {e}"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            (dst / f".repaired{ext}").unlink()
+        except OSError:
+            pass
+
+
 def update_failed(dst, jobs, failures):
     """failed.txt keeps earlier failures until those files are tried again."""
     log = dst / "failed.txt"
@@ -308,13 +380,14 @@ def update_failed(dst, jobs, failures):
     return log
 
 
-def convert_all(jobs, dst, s):
+def convert_all(jobs, files, dst, s):
     dst.mkdir(parents=True, exist_ok=True)
     print(f"\nSaving to: {dst}\nPress Ctrl+C to stop; run again to continue.\n")
     stop = threading.Event()
     before = after = worked = 0
     total = sum(f["size"] for f in jobs)
-    count, failures = Counter(), []
+    count, failures, damaged = Counter(), [], []
+    tool = find_untrunc() if s["repair"] else None
     start = time.time()
     pool = ThreadPoolExecutor(max_workers=s["workers"])
     interrupted = False
@@ -324,7 +397,9 @@ def convert_all(jobs, dst, s):
             status, a, b, msg = fut.result()
             count[status] += 1
             total -= a
-            if status == "failed":
+            if status == "damaged":
+                damaged.append((futures[fut], msg))
+            elif status == "failed":
                 failures.append(f"{futures[fut]['src']}\t{msg}")
             else:
                 before, after = before + a, after + b
@@ -332,6 +407,20 @@ def convert_all(jobs, dst, s):
                 worked += a
             left = f"about {(time.time() - start) / worked * total / 60:.0f} min left" if worked and time.time() - start > 10 else ""
             print(f"\r{i}/{len(jobs)}  {human(before)} -> {human(after)}  {left}      ", end="", flush=True)
+        if damaged and tool and not count["full"]:
+            print(f"\n\nTrying to repair {len(damaged)} damaged recordings...")
+        for f, msg in damaged:
+            if tool and not count["full"]:
+                status, a, b, msg = repair(f, files, dst, s, stop, tool)
+                print(f"  {f['src'].name}: {msg}")
+                if status == "repaired":
+                    count["repaired"] += 1
+                    before, after = before + a, after + b
+                    with open(dst / "repaired.txt", "a", encoding="utf-8") as log:
+                        log.write(f"{f['src']}\t{msg}\n")
+                    continue
+            count["failed"] += 1
+            failures.append(f"{f['src']}\t{msg}")
     except KeyboardInterrupt:
         interrupted = True
         stop.set()
@@ -347,6 +436,12 @@ def convert_all(jobs, dst, s):
     if before:
         print(f"Size: {human(before)} -> {human(after)} ({after / before:.0%} of the original)")
     log = update_failed(dst, [] if count["full"] else jobs, failures)
+    if count["repaired"]:
+        print(f"{count['repaired']} damaged recordings were repaired. Listen to them before deleting the\n"
+              f"originals. List: {dst / 'repaired.txt'}")
+    if damaged and not tool and s["repair"]:
+        print(f"{len(damaged)} recordings are cut off. To try repairing them, extract untrunc next to this\n"
+              "script and run again: https://github.com/anthwlock/untrunc/releases")
     if failures:
         print(f"KEEP the originals of the failed files. List: {log}")
     if count["full"]:
@@ -441,6 +536,8 @@ def show_menu(s, files, jobs):
         ("11", "Even out volume", "yes" if s["volume"] else "no"),
         ("12", "Redo finished files", "yes" if s["redo"] else "no, skip them"),
         ("13", "Files at the same time", s["workers"]),
+        ("14", "Repair damaged files", "no" if not s["repair"] else "yes" if find_untrunc()
+         else "untrunc not found (optional)"),
     ]
     print("\n" + "-" * 64)
     for n, label, value in rows:
@@ -496,6 +593,8 @@ def change(choice, s):
                 raise ValueError
         s["workers"] = int(ask(f"How many files at the same time (lower = PC stays faster) [{s['workers']}]: ",
                                check, s["workers"]))
+    elif choice == "14":
+        s["repair"] = not s["repair"]
     else:
         print("Please type one of the numbers or letters shown.")
 
@@ -565,10 +664,10 @@ def main():
                 if not enough_space(jobs, s):
                     continue
                 keep_awake()
-                convert_all(jobs, s["dst"], s)
+                convert_all(jobs, files, s["dst"], s)
                 return
             label = "by_date" if s["split"] else f"{kbps(s['quality'])}k"
-            convert_all(random.sample(jobs, min(TEST_COUNT, len(jobs))),
+            convert_all(random.sample(jobs, min(TEST_COUNT, len(jobs))), files,
                         s["dst"].with_name(f"{s['dst'].name}_test_{label}"), {**s, "redo": True})
             print("Listen to those files, then change settings or type A to convert.")
             continue
