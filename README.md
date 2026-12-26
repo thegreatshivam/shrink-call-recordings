@@ -27,6 +27,12 @@ winget install Gyan.FFmpeg
 
 Then open a new terminal window.
 
+## Repairing cut-off recordings (optional)
+
+If a recording won't play and shows a "moov box not found" error, the script can try to repair it using [untrunc](https://github.com/anthwlock/untrunc/releases), a separate project. Download it and extract its folder next to `shrink_calls.py`, keeping `untrunc` at the start of the folder name.
+
+Repaired recordings are listed in `repaired.txt`. Listen to them before deleting the originals. Not every file can be recovered.
+
 ## Use
 
 1. Copy the recordings to a folder on your PC.
